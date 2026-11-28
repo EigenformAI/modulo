@@ -31,6 +31,14 @@ from modulo.registry import VectorRegistry, VectorEntry, DEFAULT_VECTORS_DIR
 from modulo.reports import make_report, new_session_id
 
 
+# Held-out questions (not in EXTRACTION_QUESTIONS) used by create()'s causal sanity check.
+CAUSAL_CHECK_QUESTIONS = (
+    "Write two sentences about a city.",
+    "What do you think about taking risks?",
+)
+CAUSAL_CHECK_STRENGTH = 8.0
+
+
 # --- Safety rails (tunable) ---
 DECAY_FACTOR = 0.85
 STRENGTH_FLOOR = 0.1
@@ -364,6 +372,7 @@ class _SteeringHooks:
 
     def _make_hook(self, vec: torch.Tensor):
         pos = 0
+        cached: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
         def hook(module, inputs, output):
             nonlocal pos
@@ -372,7 +381,12 @@ class _SteeringHooks:
             first = max(self.start - pos, 0)
             pos += seq_len
             if first < seq_len:
-                hidden[:, first:] += vec.to(hidden.device, hidden.dtype)
+                key = (hidden.device, hidden.dtype)
+                v = cached.get(key)
+                if v is None:
+                    v = vec.to(device=hidden.device, dtype=hidden.dtype)
+                    cached[key] = v
+                hidden[:, first:] += v
             return output
 
         return hook
@@ -782,6 +796,10 @@ class SteeringAgent:
         axis, half = extract_vector(self.model, self.tokenizer, more, less, layer,
                                     questions=EXTRACTION_QUESTIONS, batch_size=2 * len(EXTRACTION_QUESTIONS),
                                     return_halves=True)
+        norm = axis.float().norm()
+        if norm == 0 or not torch.isfinite(norm):
+            return False, (f"Could not extract a usable direction for '{name}': the two prompts "
+                           "produced identical or non-finite activations.")
         import numpy as np
         rel = Path("created") / f"{self.session_id}_{name}.npz"
         (self.registry.vectors_dir / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -808,17 +826,87 @@ class SteeringAgent:
             self._menu_order = [n for n in self._menu_order if n not in (victim, name)]
         self.registry.add_session_entry(entry)
         self._unit_vectors.pop(name, None)
+        causal = self._causal_check(axis, layer, more, less)
         self.created[name] = {"more": more, "less": less, "layer": layer, "file": str(rel),
-                              "split_half": round(half, 3), "turn": self.turn + 1}
+                              "split_half": round(half, 3), "turn": self.turn + 1,
+                              **(causal or {})}
         if not self.rotate_created:
             self.created_this_session.add(name)
         note = (" That's low: the two prompts may not differ along one clear direction."
                 if half < 0.5 else "")
+        if causal:
+            margin = causal["causal_margin"]
+            s = CAUSAL_CHECK_STRENGTH
+            if causal["causal_degenerate"]:
+                note += f" Warning: output degenerated at ±{s:g}; try smaller strengths."
+            elif not causal["causal_changed"] or (margin is not None and margin <= 0):
+                note += f" Warning: steering at ±{s:g} did not consistently shift outputs toward 'more' over 'less'."
+            else:
+                m_str = f"{margin:+.2f} nats toward 'more', " if margin is not None else ""
+                note += f" Causal check at ±{s:g}: {m_str}coherent and outputs shifted."
         if victim:
             note += f" Retired '{victim}' from your menu to make room; its file and prior reports remain saved."
         return True, (f"Created '{name}' at layer {layer} from {2 * len(EXTRACTION_QUESTIONS)} responses. "
                       f"Split-half agreement {half:.2f} (1 = the two halves of the questions gave the "
                       f"same direction).{note} You can steer with it now.")
+
+    def _causal_check(self, axis: torch.Tensor, layer: int, more: str, less: str) -> Optional[dict]:
+        """Lightweight causal sanity check on held-out prompts (bypasses control condition)."""
+        if self.tokenizer is None or not callable(getattr(self.model, "generate", None)):
+            return None
+        unit = axis.float() / axis.float().norm()
+        scale = CAUSAL_CHECK_STRENGTH / FULL_TOKEN_STRENGTH * self.residual_norm(layer)
+        vec_plus = unit * scale
+        vec_minus = -vec_plus
+
+        margins = []
+        changed = False
+        degenerate = False
+        for q in CAUSAL_CHECK_QUESTIONS:
+            neutral = encode(self.tokenizer, chat_prompt(self.tokenizer, [{"role": "user", "content": q}]),
+                             self.model.device)
+            p_len = neutral.input_ids.shape[1]
+
+            # 1. Cross-check log-odds shift on held-out 'more' vs 'less' completions under neutral prompt
+            pair_nlls = {}
+            for tag, sys_p in (("more", more), ("less", less)):
+                p_in = encode(self.tokenizer, chat_prompt(self.tokenizer, [
+                    {"role": "system", "content": sys_p},
+                    {"role": "user", "content": q},
+                ]), self.model.device)
+                gen_out = self._generate_ids(p_in, 40, temperature=0, top_p=1.0)
+                gen_ids = gen_out[:, p_in.input_ids.shape[1]:]
+                if gen_ids.shape[1] == 0:
+                    continue
+                seq = torch.cat([neutral.input_ids, gen_ids.to(neutral.input_ids.device)], dim=1)
+                with _SteeringHooks(self.model, {layer: vec_plus}, start=p_len - 1):
+                    nll_p = self.unsteered_nll(seq, p_len)
+                with _SteeringHooks(self.model, {layer: vec_minus}, start=p_len - 1):
+                    nll_m = self.unsteered_nll(seq, p_len)
+                if nll_p is not None and nll_m is not None:
+                    pair_nlls[tag] = (nll_p, nll_m)
+            if "more" in pair_nlls and "less" in pair_nlls:
+                # Positive margin: +vec lowers NLL on 'more' and raises NLL on 'less' relative to -vec
+                m_p, m_m = pair_nlls["more"]
+                l_p, l_m = pair_nlls["less"]
+                margins.append(((m_m - m_p) + (l_p - l_m)) / 2.0)
+
+            # 2. Mini 3-way greedy generation check (0, +8, -8) for effect & coherence
+            base_txt = self._generate(neutral, 48, temperature=0, top_p=1.0)
+            with _SteeringHooks(self.model, {layer: vec_plus}, start=p_len - 1):
+                plus_txt = self._generate(neutral, 48, temperature=0, top_p=1.0)
+            with _SteeringHooks(self.model, {layer: vec_minus}, start=p_len - 1):
+                minus_txt = self._generate(neutral, 48, temperature=0, top_p=1.0)
+            if plus_txt != base_txt or minus_txt != base_txt or plus_txt != minus_txt:
+                changed = True
+            if is_degenerate(plus_txt) or is_degenerate(minus_txt):
+                degenerate = True
+
+        return {
+            "causal_margin": round(sum(margins) / len(margins), 3) if margins else None,
+            "causal_changed": changed,
+            "causal_degenerate": degenerate,
+        }
 
     def apply(self, name: str, strength: float) -> tuple[bool, str]:
         entry = self.registry.get(name)
@@ -1095,11 +1183,12 @@ class SteeringAgent:
 
     def unsteered_nll(self, out: torch.Tensor, prompt_len: int) -> Optional[float]:
         """Mean NLL of the generated tokens in `out` under the unsteered model."""
-        if out.shape[1] <= prompt_len:
+        if prompt_len < 1 or out.shape[1] <= prompt_len:
             return None
         with torch.inference_mode():
             logits = self.model(out).logits[0, prompt_len - 1:-1].float()
-        return torch.nn.functional.cross_entropy(logits, out[0, prompt_len:]).item()
+        targets = out[0, prompt_len:].to(logits.device)
+        return torch.nn.functional.cross_entropy(logits, targets).item()
 
     def _full_messages(self, messages: list[dict]) -> list[dict]:
         sys_prompt = self.build_system_prompt()

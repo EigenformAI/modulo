@@ -301,6 +301,9 @@ def inspect_file(c: Candidate, hidden_size: Optional[int], num_layers: Optional[
         if c.layer is None:
             c.ok, c.reason = False, "single vector with no layer in its name: pass --layer"
             return
+        if c.layer < 0 or (num_layers is not None and c.layer >= num_layers):
+            c.ok, c.reason = False, f"layer {c.layer} out of range"
+            return
     elif data.dim() == 2:
         c.format = "per_layer"
         rows = data.shape[0]
@@ -315,7 +318,7 @@ def inspect_file(c: Candidate, hidden_size: Optional[int], num_layers: Optional[
         if given is None:
             given = rows // 2
             c.notes.append(f"no --layer given; using the middle layer {given} (check the repo's card)")
-        elif given >= rows:
+        elif given < 0 or given >= rows:
             c.ok, c.reason = False, f"layer {given} out of range ({rows} rows)"
             return
         c.layer = given
