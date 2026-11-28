@@ -103,6 +103,9 @@ def test_inspect_file_ok(tmp_path, filename, data, layer, expect):
     ("joy_layer2.pt", torch.ones(HIDDEN * 2), None, "hidden size"),
     ("axis.pt", torch.ones(LAYERS + 1, HIDDEN), None, "embedding"),
     ("axis.pt", torch.ones(LAYERS + 3, HIDDEN), None, "rows"),
+    ("axis.pt", torch.ones(LAYERS, HIDDEN), -1, "out of range"),
+    ("joy.pt", torch.ones(HIDDEN), -1, "out of range"),
+    ("joy.pt", torch.ones(HIDDEN), LAYERS, "out of range"),
     ("cube.pt", torch.ones(2, 2, HIDDEN), None, "expected [hidden]"),
     ("v.pt", {"vector": torch.ones(HIDDEN), "layer": 1, "model": "org/other"}, None, "for org/other"),
 ])

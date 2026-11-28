@@ -833,6 +833,84 @@ def test_no_creating_after_the_debrief(creator):
     assert not r.ok and "session is over" in r.message and not creator._calls
 
 
+def test_create_rejects_zero_or_non_finite_vector(tmp_path, monkeypatch):
+    import modulo.extraction as ext
+
+    for bad in (torch.zeros(8), torch.full((8,), float("nan"))):
+        monkeypatch.setattr(ext, "extract_vector", lambda *a, _v=bad, **kw: (_v, 0.0))
+        a = SteeringAgent(model=_FakeModel(), tokenizer=None, model_name="test/model",
+                          registry=StubRegistry(vectors_dir=tmp_path))
+        ok, msg = a.create("empty_dir", "more", "less")
+        assert not ok and "identical or non-finite" in msg
+        assert "empty_dir" not in a.created and a.registry.get("empty_dir") is None
+
+
+def test_steering_hook_caches_cast_vector(monkeypatch):
+    from modulo.agent import _SteeringHooks
+
+    vec = torch.ones(4, dtype=torch.float32)
+    hooks = _SteeringHooks(model=None, layer_vectors={0: vec}, start=1)
+    hook = hooks._make_hook(vec)
+    calls = []
+    orig_to = torch.Tensor.to
+
+    def counted_to(self, *args, **kwargs):
+        if self is vec:
+            calls.append((args, kwargs))
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", counted_to)
+    # Prefill (2 tokens, steers index 1) + 3 decode steps (1 token each)
+    hook(None, None, torch.zeros(1, 2, 4))
+    for _ in range(3):
+        out = hook(None, None, torch.zeros(1, 1, 4))
+        assert torch.equal(out, torch.ones(1, 1, 4))
+    assert len(calls) == 1
+
+
+def test_create_includes_causal_sanity_check_result_and_warnings(tmp_path, monkeypatch):
+    import modulo.extraction as ext
+
+    monkeypatch.setattr(ext, "extract_vector", lambda *a, **kw: (torch.arange(1.0, 9.0), 0.85))
+    reg = StubRegistry(vectors_dir=tmp_path)
+
+    # Good causal check
+    a = SteeringAgent(model=_FakeModel(), tokenizer=None, model_name="test/model", registry=reg)
+    monkeypatch.setattr(a, "_causal_check", lambda *args: {
+        "causal_margin": 0.42, "causal_changed": True, "causal_degenerate": False,
+    })
+    ok, msg = a.create("wonder", "You are full of wonder.", "You are jaded.")
+    assert ok and "+0.42 nats toward 'more'" in msg and "coherent and outputs shifted" in msg
+    assert a.created["wonder"]["causal_margin"] == 0.42
+
+    # Failing causal check (no shift)
+    monkeypatch.setattr(a, "_causal_check", lambda *args: {
+        "causal_margin": -0.05, "causal_changed": False, "causal_degenerate": False,
+    })
+    ok2, msg2 = a.create("dud", "You are X.", "You are Y.")
+    assert ok2 and "did not consistently shift" in msg2
+
+    # Degenerate causal check
+    monkeypatch.setattr(a, "_causal_check", lambda *args: {
+        "causal_margin": 0.10, "causal_changed": True, "causal_degenerate": True,
+    })
+    ok3, msg3 = a.create("wild", "You are A.", "You are B.")
+    assert ok3 and "degenerated at ±8" in msg3
+
+
+def test_causal_check_runs_end_to_end_on_tiny_model(tmp_path):
+    from tests.test_calibration import make_agent
+
+    agent = make_agent(tmp_path)
+    # Add 'system' and words from CAUSAL_CHECK_QUESTIONS/more/less to chat_template trivially
+    axis = torch.ones(16)
+    res = agent._causal_check(axis, layer=0, more="You are formal.", less="You are casual.")
+    assert res is not None
+    assert set(res) == {"causal_margin", "causal_changed", "causal_degenerate"}
+    assert isinstance(res["causal_changed"], bool) and isinstance(res["causal_degenerate"], bool)
+    assert res["causal_margin"] is None or isinstance(res["causal_margin"], float)
+
+
 # --- the prompt's examples don't suggest values ---
 
 def test_prompt_examples_use_placeholders_not_values(agent):

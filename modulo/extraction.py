@@ -256,7 +256,7 @@ def _capture_batch(model, tokenizer, prompts, layer, max_new_tokens=64, read="me
                                                      {"role": "user", "content": q}])).input_ids[0]
            for s, q in prompts]
     eos = _eos_ids(model, tokenizer)
-    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else min(eos)
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (min(eos) if eos else 0)
     width = max(len(x) for x in ids)
     input_ids = torch.full((len(ids), width), pad, dtype=torch.long)
     prompt_mask = torch.zeros((len(ids), width), dtype=torch.long)
@@ -268,6 +268,8 @@ def _capture_batch(model, tokenizer, prompts, layer, max_new_tokens=64, read="me
         out = model.generate(input_ids=input_ids, attention_mask=prompt_mask, max_new_tokens=max_new_tokens,
                              do_sample=False, pad_token_id=pad)
     gen = out[:, width:]
+    if gen.shape[1] == 0:
+        raise ValueError("Model generated 0 tokens during extraction.")
     is_eos = torch.zeros_like(gen, dtype=torch.bool)
     for e in eos:
         is_eos |= gen == e
@@ -288,11 +290,11 @@ def _capture_batch(model, tokenizer, prompts, layer, max_new_tokens=64, read="me
             model(input_ids=out, attention_mask=mask, position_ids=position_ids)
     finally:
         handle.remove()
-    m = gen_mask.unsqueeze(-1).float()
+    m = gen_mask.to(acts.device).unsqueeze(-1).float()
     if read == "mean":
         return (acts * m).sum(1) / m.sum(1).clamp(min=1)
-    last = gen_mask.sum(1).clamp(min=1) - 1
-    return acts[torch.arange(len(ids)), last]
+    last = gen_mask.to(acts.device).sum(1).clamp(min=1) - 1
+    return acts[torch.arange(len(ids), device=acts.device), last]
 
 
 def extract_vector(model, tokenizer, prompt_a, prompt_b, layer, questions=None, n_questions=None,
